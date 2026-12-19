@@ -95,6 +95,18 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install buildozer==1.6.0 Cython==0.29.33 virtualenv
+          # Buildozer installe la PLUS HAUTE version de build-tools listée, versions candidates
+          # (« 38.0.0rc2 ») comprises, et sdkmanager ne sait pas les installer : le build échoue.
+          # On les écarte : seules les versions stables sont retenues.
+          python - <<'PY'
+          import re, buildozer.targets.android as m
+          path = m.__file__
+          src = open(path, encoding="utf-8").read()
+          old = "            build_tools_versions.append(parse(version))\n"
+          new = "            if parse(version).is_prerelease:\n                continue\n" + old
+          assert old in src and "is_prerelease" not in src, "buildozer a changé : adapter ce correctif"
+          open(path, "w", encoding="utf-8").write(src.replace(old, new, 1))
+          PY
 
       # python-for-android's current "master" builds Python 3.14 and its build
       # venv ends up with a broken pip (ImportError in `pip install -U pip`).
