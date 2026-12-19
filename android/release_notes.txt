@@ -1,6 +1,4 @@
-v0.1.48 : Tokens lockés : moins de faux positifs (Hatom) + ignorer une ligne
-- Sortie par échange : un contrat qui rend un token que vous y aviez déposé contre un reçu qu'il avait émis (unlendegate, redeem, unstake) ferme maintenant le dépôt. Corrige WTAO / SWTAO chez Hatom (Lendegate, Money Market) et le JEX Locker déjà dénoué.
-- Migration (v1 -> v2 du Booster) : un appel « migrate » sans transfert ferme la ligne du contrat migré.
-- Les contrats qui se renvoient le même token (Booster Hatom -> ferme xExchange, etc.) sont reliés : une sortie par l'un ferme la ligne de l'autre.
-- Appui long sur une ligne « locked-estimate » : « Ignorer » la retire pour ce wallet. Config API : champ « Verrouillages ignorés » (WALLET:CONTRAT).
-- Le cache d'historique change de format : une nouvelle analyse (bouton « Tokens lockés ? ») est nécessaire une fois.
+v0.1.49 : Actualisation partielle par label ou par wallet
+- Appui long (0,7 s) sur la pastille colorée d'un label : n'actualise que les wallets de ce label.
+- Appui long sur la pastille d'un wallet : n'actualise que ce wallet. Les autres gardent leurs dernières données.
+- Une actualisation partielle ne remet pas à zéro le délai « données déjà à jour » ni le défilement.

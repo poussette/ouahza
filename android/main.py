@@ -14,7 +14,7 @@ wallet to see its positions. Refresh/Copy actions sit at the bottom.
 
 from __future__ import annotations
 
-__version__ = "0.1.48"
+__version__ = "0.1.49"
 
 
 
@@ -62,7 +62,7 @@ from kivy.utils import escape_markup, platform
 import report
 from providers.safe import clean_text, safe_error, validate_rpc_url, write_private
 
-APP_VERSION = "0.1.48"
+APP_VERSION = "0.1.49"
 
 
 def _version_problems() -> list[str]:
@@ -675,6 +675,9 @@ class Collapsible(Panel):
     def toggle(self, *_, target_top=None):
         """Open/close. The header keeps its place on screen (or is moved to
         `target_top`, a window y) so the list starts right under it."""
+        if getattr(self._header, "_lp_fired", False):   # le relâchement d'un appui long n'ouvre rien
+            self._header._lp_fired = False
+            return
         sv = self._scroll_parent()
         try:
             before = target_top if target_top is not None else self._header.to_window(0, self._header.top)[1]
@@ -1637,6 +1640,45 @@ class OuahzaApp(App):
 
         widget.bind(on_touch_down=down, on_touch_move=move, on_touch_up=lambda *_a: cancel())
 
+    def _refresh_zone(self, card, dot, width, action):
+        """Zone tactile élargie autour d'une pastille : un appui long lance `action` (actualisation
+        partielle) ; le relâchement qui suit n'ouvre pas la carte."""
+        from kivy.uix.anchorlayout import AnchorLayout
+        zone = AnchorLayout(anchor_x="left", anchor_y="center", size_hint=(None, 1), width=width)
+        dot.pos_hint = {}
+        zone.add_widget(dot)
+        zone.bind(on_touch_down=lambda w, t: setattr(card, "_lp_fired", False) if w.collide_point(*t.pos) else None)
+
+        def fire():
+            card._lp_fired = True
+            action()
+
+        self._long_press(zone, fire)
+        return zone
+
+    def refresh_subset(self, match, title):
+        """Actualise seulement les wallets pour lesquels match(label, adresse) est vrai, puis les
+        remplace dans le dernier rapport (les autres wallets gardent leurs dernières données)."""
+        if self.running:
+            return
+        try:
+            entries = [e for e in report.parse_input_text(self.settings.get("config_text", ""))
+                       if match(e[0], e[2])]
+        except ValueError as exc:
+            self.status_label.text = safe_error(exc)
+            return
+        if not entries:
+            self.status_label.text = "Aucun wallet à actualiser pour cette sélection."
+            return
+        self._why = ""
+        self.running = True
+        self.run_btn.disabled = True
+        self.run_btn.text = "Chargement   "
+        self.export_btn.disabled = True
+        self.status_label.text = f"Actualisation du {title} : {len(entries)} wallet(s)..."
+        self._busy_start()
+        threading.Thread(target=self._run_worker, args=(entries, title), daemon=True).start()
+
     def ask_ignore_locked(self, wallet, holder, tok):
         box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(10))
         popup = self._popup("Ignorer ce verrouillage ?", box, size_hint=(0.92, None), height=dp(330))
@@ -1854,7 +1896,7 @@ class OuahzaApp(App):
             self._busy_ev.cancel()
             self._busy_ev = None
 
-    def _run_worker(self, entries):
+    def _run_worker(self, entries, partial_title=None):
         try:
             os.environ["ETHERSCAN_API_KEY"] = self.settings.get("etherscan_key", "") or ""
             os.environ["BEACONCHAIN_API_KEY"] = self.settings.get("beacon_key", "") or ""
@@ -1886,7 +1928,7 @@ class OuahzaApp(App):
 
             # Montants à jour affichés tout de suite, valorisés avec les derniers prix connus.
             previous = self.last_results
-            if previous:
+            if previous and not partial_title:
                 import copy
                 partial = copy.deepcopy(results)
                 if report.carry_prices(partial, previous):
@@ -1924,6 +1966,12 @@ class OuahzaApp(App):
 
             # Les positions sans valeur / < 1 centime sont masquées à l'affichage
             # (avec bouton pour les voir) ; l'export texte suit le même défaut.
+            if partial_title:
+                # Les wallets relus remplacent leur ancienne version ; les autres restent comme avant.
+                new = {(w.label or "", w.address): w for w in results}
+                merged = [new.pop((w.label or "", w.address), w) for w in (self.last_results or [])]
+                results = merged + list(new.values())
+                priced_ok = priced_ok and self.priced_ok
             self.priced_ok = priced_ok
             text_results = results
             if priced_ok:
@@ -1933,7 +1981,8 @@ class OuahzaApp(App):
                 report.filter_dust(text_results)
             text = report.format_table(text_results)
             self._save_last_report(results, priced_ok)
-            Clock.schedule_once(lambda dt: self._finish(results, text, None, priced_ok, notes, elapsed=elapsed, log=log))
+            Clock.schedule_once(lambda dt: self._finish(results, text, None, priced_ok, notes, elapsed=elapsed,
+                                                        log=log, partial=partial_title))
         except Exception as exc:
             # Never show a raw traceback: it can embed URLs with API keys.
             err = safe_error(exc) or exc.__class__.__name__
@@ -1968,10 +2017,11 @@ class OuahzaApp(App):
             return
         self.on_run(None)
 
-    def _finish(self, results, text, error, priced_ok, notes=(), stamp=None, from_disk=False, elapsed=None, log=""):
+    def _finish(self, results, text, error, priced_ok, notes=(), stamp=None, from_disk=False, elapsed=None, log="",
+                partial=None):
         self.running = False
         self._busy_stop()
-        if not from_disk:
+        if not from_disk and not partial:
             self._schedule_auto_refresh()     # le délai de 30 min part de la fin de ce traitement
         self.run_btn.disabled = False
         self.run_btn.text = "Actualiser"
@@ -1993,6 +2043,8 @@ class OuahzaApp(App):
         when = time.strftime('%d/%m/%Y à %H:%M', time.localtime(stamp)) if stamp else time.strftime('%d/%m/%Y à %H:%M')
         took = f" ({elapsed:.0f} s)" if elapsed is not None and not from_disk else ""
         msg = f"Mis à jour le {when}{took} · {len(results)} wallet(s)"
+        if partial:
+            msg = f"Actualisé : {partial} ({when}{took}) · les autres wallets gardent leurs dernières données"
         if from_disk:
             msg += " · dernières données enregistrées, appuie sur Actualiser"
         if log and not from_disk:
@@ -2011,8 +2063,9 @@ class OuahzaApp(App):
         self._why = ""
         self.status_label.text = msg
         self.export_btn.disabled = False
-        self.scroll.scroll_y = 1
-        if not from_disk:
+        if not partial:
+            self.scroll.scroll_y = 1
+        if not from_disk and not partial:      # une actualisation partielle ne rend pas tout le rapport « à jour »
             self._mark_done(results, priced_ok)      # TOUT dernier acte : le délai de 60 s part d'ici
 
     # ---------------------------------------------------------------- results
@@ -2191,7 +2244,10 @@ class OuahzaApp(App):
             padding=(dp(16), dp(12), dp(16), dp(12)), spacing=dp(8),
         )
         row1 = BoxLayout(size_hint=(1, None), height=dp(26), spacing=dp(10))
-        row1.add_widget(Dot(e["color"]))
+        row1.add_widget(self._refresh_zone(
+            card, Dot(e["color"]), dp(30),
+            lambda: self.refresh_subset(lambda lab, _a, e=e: (lab or "") == (e["wallets"][0].label or ""),
+                                        f"label « {e['name']} »")))
         row1.add_widget(mk_label(esc(e["name"]), size=15, bold=True, markup=True))
         row1.add_widget(mk_amount(
             fmt_eur0(e["eur"]), size=16, bold=True, size_hint=(None, 1), width=dp(100),
@@ -2241,7 +2297,11 @@ class OuahzaApp(App):
             padding=(dp(14), dp(8), dp(12), dp(8)), spacing=dp(10), radius=dp(12),
         )
         chev = Chevron()
-        card.add_widget(Dot(CHAIN_COLORS.get(w.chain, OTHER_COLOR), size=8))
+        card.add_widget(self._refresh_zone(
+            card, Dot(CHAIN_COLORS.get(w.chain, OTHER_COLOR), size=8), dp(26),
+            lambda: self.refresh_subset(
+                lambda lab, addr, w=w: (lab or "") == (w.label or "") and addr == w.address,
+                f"wallet {short_addr(w.address)}")))
         # Two lines (chain, then the short address) so the address never wraps on a narrow phone.
         ident = BoxLayout(orientation="vertical", size_hint=(1, 1))
         ident.add_widget(mk_label(f"[b]{esc(w.chain)}[/b]", size=13, markup=True, size_hint=(1, 0.55)))
