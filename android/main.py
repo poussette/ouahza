@@ -14,7 +14,7 @@ wallet to see its positions. Refresh/Copy actions sit at the bottom.
 
 from __future__ import annotations
 
-__version__ = "0.1.49"
+__version__ = "0.1.50"
 
 
 
@@ -62,7 +62,7 @@ from kivy.utils import escape_markup, platform
 import report
 from providers.safe import clean_text, safe_error, validate_rpc_url, write_private
 
-APP_VERSION = "0.1.49"
+APP_VERSION = "0.1.50"
 
 
 def _version_problems() -> list[str]:
@@ -672,7 +672,7 @@ class Collapsible(Panel):
             w = w.parent
         return w
 
-    def toggle(self, *_, target_top=None):
+    def toggle(self, *_, target_top=None, quiet=False):
         """Open/close. The header keeps its place on screen (or is moved to
         `target_top`, a window y) so the list starts right under it."""
         if getattr(self._header, "_lp_fired", False):   # le relâchement d'un appui long n'ouvre rien
@@ -694,7 +694,7 @@ class Collapsible(Panel):
             self._open = True
         if self._chev is not None:
             self._chev.open = self._open
-        if sv is not None:
+        if sv is not None and not quiet:
             for delay in (0, 0.08, 0.25):
                 Clock.schedule_once(lambda dt, sv=sv, b=before: self._anchor(sv, b), delay)
 
@@ -2034,8 +2034,11 @@ class OuahzaApp(App):
             return
         self.last_results = results
         self.last_text = text
+        opened = self._open_state() if partial else None
         try:
             self.render_results(results)
+            if opened:
+                self._restore_open_state(opened)
         except Exception as exc:
             self.results_box.add_widget(WrapLabel(
                 text=f"[color={RED_HEX}]{esc(safe_error(exc))}[/color]", markup=True, font_size=sp(11),
@@ -2069,6 +2072,39 @@ class OuahzaApp(App):
             self._mark_done(results, priced_ok)      # TOUT dernier acte : le délai de 60 s part d'ici
 
     # ---------------------------------------------------------------- results
+
+    def _open_state(self):
+        """Labels et wallets actuellement ouverts + position de défilement (pour les retrouver
+        tels quels après une actualisation partielle)."""
+        labels = {c.entry["name"] for c in self.label_colls if getattr(c, "_open", False)}
+        wallets = {(c.wallet.label or "", c.wallet.address) for c in self.wallet_colls
+                   if getattr(c, "_open", False) and (c.wallet.label or "Sans label") in labels}
+        try:
+            view = self.scroll.children[0]
+            above = (1.0 - self.scroll.scroll_y) * max(0.0, view.height - self.scroll.height)
+        except Exception:
+            above = None
+        return {"labels": labels, "wallets": wallets, "above": above}
+
+    def _restore_open_state(self, st):
+        for lc in list(self.label_colls):
+            if lc.entry["name"] in st["labels"]:
+                lc.toggle(quiet=True)
+        for wc in list(self.wallet_colls):
+            if (wc.wallet.label or "", wc.wallet.address) in st["wallets"]:
+                wc.toggle(quiet=True)
+
+        def put_back(_dt):
+            try:
+                view = self.scroll.children[0]
+                extra = view.height - self.scroll.height
+                if st["above"] is not None and extra > 0:
+                    self.scroll.scroll_y = min(1.0, max(0.0, 1.0 - st["above"] / extra))
+            except Exception:
+                pass
+
+        for delay in (0.05, 0.3):
+            Clock.schedule_once(put_back, delay)
 
     def render_results(self, results):
         box = self.results_box

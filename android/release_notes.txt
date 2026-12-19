@@ -1,4 +1,2 @@
-v0.1.49 : Actualisation partielle par label ou par wallet
-- Appui long (0,7 s) sur la pastille colorée d'un label : n'actualise que les wallets de ce label.
-- Appui long sur la pastille d'un wallet : n'actualise que ce wallet. Les autres gardent leurs dernières données.
-- Une actualisation partielle ne remet pas à zéro le délai « données déjà à jour » ni le défilement.
+v0.1.50 : Actualisation partielle : réouverture automatique
+- Après une actualisation partielle (appui long sur la pastille d'un label ou d'un wallet), les labels et wallets qui étaient ouverts se rouvrent tout seuls, à la même position de défilement.
