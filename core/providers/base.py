@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.47"
+__version__ = "0.1.48"
 
 
 
@@ -26,6 +26,9 @@ class TokenBalance:
     #: kind of asset, e.g. "token" (fungible, default), "nft", "sft",
     #: "meta-esdt". Chains without that distinction just leave it as "token".
     asset_type: str = "token"
+    #: for a "locked-estimate" line: full address of the smart contract holding the
+    #: tokens (lets the app offer to ignore it); None for every other line.
+    holder: str | None = None
     #: a provider that already valued this line (or deliberately left it
     #: unpriced, see providers/dataapi.py) sets this instance attribute to True:
     #: apply_pricing then asks no price source for it. Not a dataclass field,

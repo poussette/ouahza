@@ -185,6 +185,65 @@ class TestLedger(unittest.TestCase):
         self.assertEqual(len(mvx_flows.compute_engaged(ME, items)), mvx_flows.MAX_POSITIONS)
 
 
+LEND = "erd1qqqqqqqqqqqqqpgq" + "l" * 42
+HS = "HSWTAO-1a2b3c"
+WTAO = "WTAO-4d5e6f"
+
+
+def named(item, dest_name=None, src_name=None):
+    if dest_name:
+        item["receiverAssets"] = {"name": dest_name}
+    if src_name:
+        item["senderAssets"] = {"name": src_name}
+    return item
+
+
+class TestExchangeExit(unittest.TestCase):
+    """Hatom Lendegate: the deposit is a plain send, the exit is an exchange (receipt sent, token back)."""
+
+    def history(self):
+        dep = named(out("d", 1000, LEND, tr(WTAO, 10 * E18)), dest_name="Hatom: TAO Lendegate")
+        ex = named(out("x", 5000, LEND, tr(HS, 10 * E18)), dest_name="Hatom: TAO Lendegate")
+        ex["function"] = "unlendegate"
+        rec = named(back("xr", 5006, "x", LEND, tr(WTAO, 10 * E18)), src_name="Hatom: TAO Lendegate")
+        issued = named(back("is", 1100, "elsewhere", LEND, tr(HS, 10 * E18)), src_name="Hatom: TAO Lendegate")
+        return [dep, issued, ex, rec]
+
+    def test_exit_through_an_exchange_closes_the_deposit(self):
+        self.assertEqual(mvx_flows.compute_engaged(ME, self.history()[:2])[0].amount, 10.0)
+        self.assertEqual(mvx_flows.compute_engaged(ME, self.history()), [])
+
+    def test_exchange_never_opens_a_position(self):
+        self.assertEqual(mvx_flows.compute_engaged(ME, self.history()[2:]), [])
+
+    def test_partial_exit_leaves_the_rest(self):
+        items = self.history()
+        items[3] = named(back("xr", 5006, "x", LEND, tr(WTAO, 4 * E18)), src_name="Hatom: TAO Lendegate")
+        pos = mvx_flows.compute_engaged(ME, items)
+        self.assertEqual([round(p.amount, 6) for p in pos], [6.0])
+
+    def test_migration_without_transfer_closes_the_position(self):
+        mig = out("m", 3000, LEND)
+        mig["function"] = "migrate"
+        dep = out("d", 1000, LEND, tr(WTAO, 10 * E18))
+        self.assertEqual(mvx_flows.compute_engaged(ME, [dep])[0].amount, 10.0)
+        self.assertEqual(mvx_flows.compute_engaged(ME, [dep, mig]), [])
+        # a migration BEFORE the deposit does not cancel it
+        late = out("d2", 4000, LEND, tr(WTAO, 5 * E18))
+        pos = mvx_flows.compute_engaged(ME, [dep, mig, late])
+        self.assertEqual([round(p.amount, 6) for p in pos], [5.0])
+
+    def test_state_with_links_and_xflow_roundtrips(self):
+        mvx_flows.set_cache_path(None)
+        mvx_flows.clear_cache()
+        st = mvx_flows.State()
+        st.xflow["hatom|" + WTAO] = 5
+        st.links[LEND] = LEND
+        again = mvx_flows.State.from_json(json.loads(json.dumps(st.to_json())))
+        self.assertEqual(again.xflow, st.xflow)
+        self.assertEqual(again.links, st.links)
+
+
 class TestWindowReading(Base):
     def history(self):
         # real shape: 1M locked long ago, unlocked (answer stamped +12 s), then 1000 locked; noise in between

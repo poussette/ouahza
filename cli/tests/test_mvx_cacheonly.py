@@ -46,6 +46,16 @@ class CacheOnly(unittest.TestCase):
         self.assertNotIn("not analysed", w.warning or "")
         self.assertFalse([u for u in self.h.public_calls() if "/transfers" in u], self.h.public_calls())
 
+    def test_holder_is_set_and_wallet_contract_ignore_hides_the_line(self):
+        from test_mvx_catchup import C
+        mvx_flows.catch_up(_P_ADDR, _api(_history(300)))
+        w = self._balance()
+        locked = [t for t in w.tokens if t.asset_type == "locked-estimate"]
+        self.assertEqual([t.holder for t in locked], [C])
+        with mock.patch.dict(os.environ, {"MVX_FLOWS_IGNORE": f"{_P_ADDR}:{C}"}):
+            w = self._balance()
+        self.assertFalse([t for t in w.tokens if t.asset_type == "locked-estimate"])
+
 
 from test_dataapi import ADDR as _P_ADDR  # noqa: E402
 

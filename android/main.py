@@ -14,7 +14,7 @@ wallet to see its positions. Refresh/Copy actions sit at the bottom.
 
 from __future__ import annotations
 
-__version__ = "0.1.47"
+__version__ = "0.1.48"
 
 
 
@@ -62,7 +62,7 @@ from kivy.utils import escape_markup, platform
 import report
 from providers.safe import clean_text, safe_error, validate_rpc_url, write_private
 
-APP_VERSION = "0.1.47"
+APP_VERSION = "0.1.48"
 
 
 def _version_problems() -> list[str]:
@@ -135,6 +135,7 @@ DEFAULT_SETTINGS = {
     "mvx_gateway": "",
     "mvx_gateway_key": "",
     "data_api_token": "",
+    "mvx_ignore": "",
 }
 
 #: limits on what a (possibly corrupted/tampered) settings file or a huge
@@ -170,6 +171,13 @@ def sanitize_settings(raw) -> dict:
     dt = raw.get("data_api_token")
     if isinstance(dt, str):
         out["data_api_token"] = "".join(ch for ch in dt.strip() if 33 <= ord(ch) < 127)[:MAX_KEY_CHARS]
+    ig = raw.get("mvx_ignore")
+    if isinstance(ig, str):
+        # WALLET:CONTRACT or CONTRACT entries, separated by commas: bech32 text only
+        out["mvx_ignore"] = ",".join(
+            e for e in (x.strip() for x in re.split(r"[,;\s]+", ig[:5000]))
+            if e and re.fullmatch(r"[a-z0-9]{8,70}(:[a-z0-9]{8,70})?", e.lower())
+        )[:5000]
     for k in ("secure_screen", "check_updates"):
         if isinstance(raw.get(k), bool):
             out[k] = raw[k]
@@ -915,7 +923,7 @@ class OuahzaApp(App):
         """Empreinte de ce qui détermine le rapport (adresses, clés, passerelle) : jamais écrite en clair."""
         raw = "\n".join(str(self.settings.get(k, "") or "") for k in
                         ("config_text", "etherscan_key", "beacon_key", "mvx_gateway", "mvx_gateway_key",
-                         "data_api_token"))
+                         "data_api_token", "mvx_ignore"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def _meta_path(self):
@@ -1416,6 +1424,10 @@ class OuahzaApp(App):
             "Token data-api Ecompass (optionnel)", self.settings.get("data_api_token", ""), password=True,
             hint="vide = API publique seule",
         )
+        ignore = row(
+            "Verrouillages ignorés (WALLET:CONTRAT, séparés par des virgules)", self.settings.get("mvx_ignore", ""),
+            hint="vide = aucun",
+        )
         content.add_widget(Widget())
         buttons = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(8))
         cancel = RoundedButton(text="Annuler", bg=SURFACE2, font_size=sp(15))
@@ -1423,7 +1435,7 @@ class OuahzaApp(App):
         buttons.add_widget(cancel)
         buttons.add_widget(save)
         content.add_widget(buttons)
-        popup = self._popup("Config API", content, size_hint=(0.95, None), height=dp(550))
+        popup = self._popup("Config API", content, size_hint=(0.95, None), height=dp(620))
 
         def do_save(_b):
             new = dict(self.settings)
@@ -1433,6 +1445,7 @@ class OuahzaApp(App):
                 "mvx_gateway": gateway.text.strip(),
                 "mvx_gateway_key": gateway_key.text.strip(),
                 "data_api_token": data_api.text.strip(),
+                "mvx_ignore": ignore.text.strip(),
             })
             self.save_settings(new)
             rejected = bool(gateway.text.strip()) and not self.settings.get("mvx_gateway")
@@ -1598,6 +1611,64 @@ class OuahzaApp(App):
         popup.open()
 
     # ------------------------------------------------- tokens lockés (analyse)
+
+    @staticmethod
+    def _long_press(widget, callback, delay=0.7):
+        """Appui long (sans défilement) sur `widget` -> callback()."""
+        state = {"ev": None, "pos": None}
+
+        def cancel(*_a):
+            if state["ev"] is not None:
+                state["ev"].cancel()
+                state["ev"] = None
+
+        def down(w, touch):
+            if w.collide_point(*touch.pos):
+                cancel()
+                state["pos"] = touch.pos
+                state["ev"] = Clock.schedule_once(lambda dt: (cancel(), callback()), delay)
+            return False
+
+        def move(w, touch):
+            p = state["pos"]
+            if p and (abs(touch.x - p[0]) > dp(10) or abs(touch.y - p[1]) > dp(10)):
+                cancel()
+            return False
+
+        widget.bind(on_touch_down=down, on_touch_move=move, on_touch_up=lambda *_a: cancel())
+
+    def ask_ignore_locked(self, wallet, holder, tok):
+        box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(10))
+        popup = self._popup("Ignorer ce verrouillage ?", box, size_hint=(0.92, None), height=dp(330))
+        box.add_widget(WrapLabel(
+            text=(f"{esc(tok.symbol)} {fmt_amount(tok.amount)}\n[size={int(sp(11))}][color={MUTED_HEX}]"
+                  f"{esc(tok.name or '')}[/color][/size]\n\n"
+                  "Si ces tokens ont été retirés (ou n'ont jamais été verrouillés), cette ligne ne sera "
+                  "plus comptée pour ce wallet. Modifiable dans Config API."),
+            markup=True, font_size=sp(12.5), color=TEXT,
+        ))
+        row = BoxLayout(size_hint=(1, None), height=dp(48), spacing=dp(10))
+        cancel = RoundedButton(text="Annuler", bg=SURFACE2)
+        ok = RoundedButton(text="Ignorer", bg=ACCENT, fg=BG)
+        cancel.bind(on_release=lambda _b: popup.dismiss())
+
+        def do(_b):
+            popup.dismiss()
+            items = [e for e in (self.settings.get("mvx_ignore", "") or "").split(",") if e]
+            entry = f"{wallet}:{holder}"
+            if entry not in items:
+                items.append(entry)
+            new = dict(self.settings)
+            new["mvx_ignore"] = ",".join(items)
+            self.save_settings(new)
+            self._fresh = None
+            self.on_run(None)
+
+        ok.bind(on_release=do)
+        row.add_widget(cancel)
+        row.add_widget(ok)
+        box.add_widget(row)
+        popup.open()
 
     def _mvx_addresses(self):
         try:
@@ -1792,6 +1863,7 @@ class OuahzaApp(App):
             os.environ["WALLET_DATA_API_TOKEN"] = self.settings.get("data_api_token", "") or ""
             # Valorisation des LP toujours active ; un contrat inconnu n'est valorisé qu'après
             # approbation explicite (bannière « pools LP à approuver »), jamais en mode permissif.
+            os.environ["MVX_FLOWS_IGNORE"] = self.settings.get("mvx_ignore", "") or ""
             os.environ["MVX_FLOWS"] = "cache"   # actualisation : jamais de lecture d'historique (bouton « Tokens lockés »)
             os.environ["WALLET_LP_PRICING"] = "1"
             os.environ["WALLET_LP_TRUST_ALL"] = "0"
@@ -2241,7 +2313,13 @@ class OuahzaApp(App):
             for t in ordered[state["n"]:state["n"] + count]:
                 tag = t.asset_type if t.asset_type != "token" else None
                 name = t.name if t.name and t.name != t.symbol else None
-                body.add_widget(self._row(t.symbol, tag, name, t.amount, t.usd_value, t.eur_value))
+                holder = t.holder if t.asset_type == "locked-estimate" and t.holder else None
+                if holder:
+                    name = (name or "") + "\n(appui long : ce n'est pas verrouillé)"
+                row = self._row(t.symbol, tag, name, t.amount, t.usd_value, t.eur_value)
+                if holder:
+                    self._long_press(row, lambda a=w.address, h=holder, tt=t: self.ask_ignore_locked(a, h, tt))
+                body.add_widget(row)
             state["n"] = min(len(ordered), state["n"] + count)
 
         def add_tail():

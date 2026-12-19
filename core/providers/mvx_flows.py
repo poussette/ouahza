@@ -28,7 +28,7 @@ LAG_SECONDS is integrated at all (indexer lag).
 """
 from __future__ import annotations
 
-__version__ = "0.1.47"
+__version__ = "0.1.48"
 
 import json
 import os
@@ -200,6 +200,13 @@ class State:
         self.calls: dict[str, list] = {}      # group -> [ts, called contract, had tokens out, contract name]
         self.recent_returned: dict[str, int] = {}   # group -> ts of an answer with nothing to charge
         self.cnames: dict[str, str] = {}      # contract -> public name (kept even when a balance returns to zero)
+        # exchange groups (tokens sent AND something back) never make a position, but they do tell
+        # when a protocol was left: "protocol|token" -> raw sent to the protocol minus raw received
+        self.xflow: dict[str, int] = {}
+        # contracts that forward each other's tokens: when a transaction sends token X to contract A
+        # and token X comes back (rewards, dust) from contract B, B is where A put the tokens
+        # (a booster staking into a farm...). Union-find: contract -> parent
+        self.links: dict[str, str] = {}
         self.address = ""                     # the wallet (not saved: set when the ledger is used)
 
     # ---------------------------------------------------------- persistence
@@ -215,6 +222,8 @@ class State:
                 "pending": pend, "calls": dict(list(self.calls.items())[-400:]),
                 "returned": dict(list(self.recent_returned.items())[-500:]),
                 "cnames": dict(list(self.cnames.items())[-MAX_CNAMES:]),
+                "xflow": {k: str(v) for k, v in list(self.xflow.items())[:MAX_NET_ENTRIES] if v != 0},
+                "links": dict(list(self.links.items())[:MAX_NET_ENTRIES]),
                 "done": self.done, "seen": self.seen, "total": self.total, "win": self.win}
 
     @classmethod
@@ -248,9 +257,11 @@ class State:
                 if isinstance(g, str) and isinstance(ts, int) and clean:
                     st.pending[g] = [ts, clean]
             for g, v in (doc.get("calls") or {}).items():
-                ts, contract, had_out, name = v
+                ts, contract, had_out, name = v[:4]
                 if isinstance(g, str) and isinstance(ts, int) and is_contract(contract):
-                    st.calls[g] = [ts, contract, bool(had_out), clean_text(name, 60)]
+                    legs = [[t, int(r)] for t, r in (v[4] if len(v) > 4 and isinstance(v[4], list) else [])
+                            if isinstance(t, str) and _TOKEN_RE.fullmatch(t)][:8]
+                    st.calls[g] = [ts, contract, bool(had_out), clean_text(name, 60), legs]
             for g, ts in (doc.get("returned") or {}).items():
                 if isinstance(g, str) and isinstance(ts, int) and not isinstance(ts, bool):
                     st.recent_returned[g] = ts
@@ -258,6 +269,13 @@ class State:
                 for k, m in st.meta.items():
                     if m[0] and k.partition("|")[0] not in st.cnames:
                         st.cnames[k.partition("|")[0]] = m[0]
+            for k, v in (doc.get("xflow") or {}).items():
+                proto, _, token = str(k).rpartition("|")
+                if proto and _TOKEN_RE.fullmatch(token) and len(st.xflow) < MAX_NET_ENTRIES:
+                    st.xflow[f"{clean_text(proto, 60).lower()}|{token}"] = int(v)
+            for c, par in (doc.get("links") or {}).items():
+                if is_contract(c) and is_contract(par) and len(st.links) < MAX_NET_ENTRIES:
+                    st.links[c] = par
             for c, n in (doc.get("cnames") or {}).items():
                 if is_contract(c) and isinstance(n, str) and n and len(st.cnames) < MAX_CNAMES:
                     st.cnames[c] = clean_text(n, 60)
@@ -302,7 +320,17 @@ class State:
                     name = clean_text(a.get("name"), 60) if isinstance(a, dict) else ""
                     if name:
                         self.cnames[dest] = name
-                    self.calls[grp] = [ts, dest, bool(valid), name]
+                    old = self.calls.get(grp)
+                    legs = (old[4] if old and len(old) > 4 else []) + [[t, a] for t, a, _d, _k in valid]
+                    self.calls[grp] = [ts, dest, bool(valid) or bool(old and old[2]), name or (old[3] if old else ""), legs[:8]]
+                    if not valid and clean_text(i.get("function"), 40).lower().startswith("migrate"):
+                        # a migration (v1 -> v2 booster...) moves the staked balance inside the protocol
+                        # without any token transfer: whatever this contract held is no longer here
+                        self._settle_pending(ts)
+                        for key in [k for k, v in self.net.items() if k.startswith(dest + "|") and v > 0]:
+                            _c, _, token = key.partition("|")
+                            self.stats.setdefault(key, [0, 0, 0, []])[1] += 1
+                            self.net[key] = 0
                     if valid and grp not in self.recent_returned:
                         func = clean_text(i.get("function"), 40)
                         entry = self.pending.setdefault(grp, [ts, []])
@@ -320,8 +348,44 @@ class State:
                 continue
             info = self.calls.get(grp)
             if info and info[2]:                         # tokens went out in this group: exchange / receipt
+                if grp not in self.recent_returned:
+                    pname = info[3] or self.cnames.get(info[1], "")
+                    proto_in = pname.split(":", 1)[0].strip().lower() if ":" in pname else ""
+                    if proto_in:
+                        for t, a in (info[4] if len(info) > 4 else []):
+                            self.xflow[f"{proto_in}|{t}"] = self.xflow.get(f"{proto_in}|{t}", 0) + a
+                sa = i.get("senderAssets")
+                payer_name = (clean_text(sa.get("name"), 60) if isinstance(sa, dict) else "") or self.cnames.get(sender, "")
+                if payer_name:
+                    self.cnames[sender] = payer_name
+                proto_out = payer_name.split(":", 1)[0].strip().lower() if ":" in payer_name else ""
+                if proto_out:
+                    for token, amount, _d, _k in valid:
+                        self.xflow[f"{proto_out}|{token}"] = self.xflow.get(f"{proto_out}|{token}", 0) - amount
+                sent_tokens = {t for t, _a in (info[4] if len(info) > 4 else [])}
+                for token, _amount, _d, _k in valid:
+                    if token in sent_tokens and sender != info[1]:
+                        self._union(info[1], sender)
                 self.recent_returned[grp] = ts
                 self.pending.pop(grp, None)
+                # ... but a contract that gives back a token the wallet had deposited into it, in
+                # exchange for a receipt (unlendegate, redeem, unstake with an NFT...), is the EXIT
+                # of that deposit: the exchange never created a position, it can only close one.
+                self._settle_pending(ts)          # earlier deposits are part of the ledger before closing one
+                # only when what the wallet handed over is a receipt this protocol issued to it earlier
+                # (a swap pays with an ordinary token and must never touch a position)
+                sent_ids = [t for t, _a in (info[4] if len(info) > 4 else [])]
+                pn = info[3] or self.cnames.get(info[1], "")
+                proto_called = pn.split(":", 1)[0].strip().lower() if ":" in pn else self._protocol(f"{info[1]}|")
+                receipt = bool(proto_called) and any(
+                    v < 0 and k.partition("|")[2] in sent_ids and self._protocol(k) == proto_called
+                    for k, v in self.net.items())
+                for token, amount, decimals, ticker in (valid if receipt else []):
+                    for holder in (info[1], sender):
+                        if self.net.get(f"{holder}|{token}", 0) > 0:
+                            self._add(holder, token, -amount, ticker, decimals, "")
+                            self.stats.setdefault(f"{holder}|{token}", [0, 0, 0, []])[1] += 1
+                            break
                 continue
             if not info:                                 # not the wallet's own call
                 self.recent_returned[grp] = ts
@@ -339,6 +403,33 @@ class State:
                 self.stats.setdefault(f"{holder}|{token}", [0, 0, 0, []])[1] += 1
         self.settle(watermark)
 
+    def _root(self, c: str) -> str:
+        seen = 0
+        while self.links.get(c, c) != c and seen < 64:
+            c = self.links[c]
+            seen += 1
+        return c
+
+    def _union(self, a: str, b: str) -> None:
+        ra, rb = self._root(a), self._root(b)
+        if ra != rb and len(self.links) < MAX_NET_ENTRIES:
+            lo, hi = sorted((ra, rb))
+            self.links[hi] = lo
+            self.links.setdefault(lo, lo)
+
+    def linked_totals(self) -> tuple[dict, dict]:
+        """({(component, token): net}, {component: contracts}) over linked contracts only."""
+        members: dict[str, set] = {}
+        for c in self.links:
+            members.setdefault(self._root(c), set()).add(c)
+        out: dict[tuple[str, str], int] = {}
+        for key, raw in self.net.items():
+            c, _, token = key.partition("|")
+            root = self._root(c)
+            if root in members and len(members[root]) > 1:
+                out[(root, token)] = out.get((root, token), 0) + raw
+        return out, members
+
     def _add(self, contract, token, raw, ticker, decimals, name) -> None:
         key = f"{contract}|{token}"
         self.net[key] = self.net.get(key, 0) + raw
@@ -346,6 +437,14 @@ class State:
         self.meta[key] = [name or (old[0] if old else ""), ticker, decimals]
 
     def settle(self, watermark: int) -> None:
+        self._settle_pending(watermark)
+        for book in (self.recent_returned,):
+            for grp in [g for g, ts in book.items() if ts < watermark - KEEP_GROUPS]:
+                del book[grp]
+        for grp in [g for g, v in self.calls.items() if v[0] < watermark - KEEP_GROUPS]:
+            del self.calls[grp]
+
+    def _settle_pending(self, watermark: int) -> None:
         for grp in [g for g, (ts, _) in self.pending.items() if ts <= watermark - SETTLE_SECONDS]:
             ts, deps = self.pending.pop(grp)
             for contract, token, raw, ticker, decimals, name, func in deps:
@@ -355,16 +454,12 @@ class State:
                 st[2] = max(st[2], ts)
                 if func and func not in st[3] and len(st[3]) < 3:
                     st[3].append(func)
-        for book in (self.recent_returned,):
-            for grp in [g for g, ts in book.items() if ts < watermark - KEEP_GROUPS]:
-                del book[grp]
-        for grp in [g for g, v in self.calls.items() if v[0] < watermark - KEEP_GROUPS]:
-            del self.calls[grp]
 
     def describe(self, token_filter: str | None = None) -> list[str]:
         """One line per (contract, token) of the ledger, for diagnosis."""
         rows = []
         groups = self.group_totals()
+        linked, _members = self.linked_totals()
         gpos: dict[tuple[str, str], int] = {}
         for k2, r2 in self.net.items():
             p2 = self._protocol(k2)
@@ -387,6 +482,9 @@ class State:
             proto = self._protocol(key)
             if proto and raw > 0 and self._closed(proto, token, groups, gpos):
                 tag = (tag + " [protocol net <= 0: withdrawn elsewhere]").strip()
+                tag = " " + tag
+            if raw > 0 and linked.get((self._root(contract), token), 1) <= 0:
+                tag = (tag + " [linked contracts net <= 0: withdrawn elsewhere]").strip()
                 tag = " " + tag
             rows.append((abs(raw / 10 ** decimals), f"{tag.strip() + ' ' if tag else ''}{contract}  {name or '-'}  {ticker}  net={raw / 10 ** decimals:,.4f}"
                          f"  deposits={nd} withdrawals={nr} last_deposit={when}  functions={','.join(funcs) or '-'}"))
@@ -414,6 +512,10 @@ class State:
             if proto:
                 tk = (proto, key.partition("|")[2])
                 out[tk] = out.get(tk, 0) + raw
+        for key, raw in self.xflow.items():
+            proto, _, token = key.rpartition("|")
+            if (proto, token) in out:                   # only to close a position, never to open one
+                out[(proto, token)] += raw
         return out
 
     def _closed(self, proto: str, token: str, totals: dict, positives: dict) -> bool:
@@ -439,6 +541,7 @@ class State:
                 c = key.partition("|")[0]
                 breadth[c] = breadth.get(c, 0) + 1
         totals = self.group_totals()
+        linked, _members = self.linked_totals()
         positives: dict[tuple[str, str], int] = {}
         for key, raw in self.net.items():
             proto = self._protocol(key)
@@ -456,6 +559,8 @@ class State:
             proto = self._protocol(key)
             if proto and self._closed(proto, token, totals, positives):
                 continue          # withdrawn through another module of the same protocol
+            if linked.get((self._root(contract), token), 1) <= 0:
+                continue          # withdrawn through a contract this one forwards its tokens to
             name, ticker, decimals = self.meta[key]
             out.append(Position(contract, name, token, ticker, raw / 10 ** decimals))
         out.sort(key=lambda p: -p.amount)
@@ -497,7 +602,7 @@ def set_cache_path(path: str | None) -> None:
                     with open(path, encoding="utf-8") as f:
                         doc = json.load(f)
                     # v4: native EGLD paybacks are understood (a missing nonce counts as 0); older ledgers are ignored (re-read), names/hints stay valid
-                    wallets = doc.get("wallets") if isinstance(doc, dict) and doc.get("v") == 4 else None
+                    wallets = doc.get("wallets") if isinstance(doc, dict) and doc.get("v") == 5 else None
                     for k, h in (doc.get("hints") or {}).items() if isinstance(doc, dict) and isinstance(doc.get("hints"), dict) else ():
                         try:
                             if len(_hints) < 400 and isinstance(k, str) and len(k) < 200 and len(h) == 2:
@@ -523,7 +628,7 @@ def save_cache() -> None:
     with _lock:
         if not _path or not _dirty:
             return
-        blob = json.dumps({"v": 4, "wallets": {a: s.to_json() for a, s in _states.items()},
+        blob = json.dumps({"v": 5, "wallets": {a: s.to_json() for a, s in _states.items()},
                            "names": {c: n for c, n in _names.items() if n},
                            "hints": dict(_hints)})
         path, _dirty = _path, False
