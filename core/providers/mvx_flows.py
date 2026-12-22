@@ -28,7 +28,7 @@ LAG_SECONDS is integrated at all (indexer lag).
 """
 from __future__ import annotations
 
-__version__ = "0.1.50"
+__version__ = "0.1.51"
 
 import json
 import os
@@ -583,8 +583,73 @@ _states: dict[str, State] = {}
 _names: dict[str, str] = {}
 _path: str | None = None
 _dirty = False
-_lock = threading.Lock()
+_lock = threading.RLock()
 _use_fields = True
+
+# Real balance of a contract, read on the blockchain: "contract|token" -> [balance, wallet's estimated
+# amount when it was read, timestamp]. A contract that really holds a wallet's locked tokens holds AT
+# LEAST that amount; one that holds less (bridge, converter, forwarder that burned or moved them) does not
+# hold this lock. Needs no name and no function of the contract.
+_held: dict[str, list] = {}
+HELD_TOLERANCE = 0.999
+HELD_RECHECK_SECONDS = 3 * 86400
+
+
+def _visible(positions: list) -> list:
+    """Drop the positions the contract provably does not hold (balance read on the blockchain)."""
+    with _lock:
+        held = dict(_held)
+    out = []
+    for p in positions:
+        h = held.get(f"{p.contract}|{p.token}")
+        if h and h[0] < p.amount * HELD_TOLERANCE and p.amount <= h[1] * 1.001:
+            continue
+        out.append(p)
+    return out
+
+
+def refiltered(address: str, res: "Result") -> "Result":
+    """`res` with the positions recomputed from the ledger and the holdings verdicts known now."""
+    with _lock:
+        st = _states.get(address)
+        pos = _visible(st.positions()) if st else res.positions
+    return res._replace(positions=pos)
+
+
+def verify_holdings(address: str, get_balance: Callable[[str, str], "float | None"],
+                    budget: list | None = None) -> int:
+    """Read, for each estimated position of the wallet, how much of the token its contract really
+    holds (`get_balance(contract, token)`: units, or None when the contract has none). Already known
+    verdicts cost nothing until the estimate grows or 3 days pass. Network errors leave the position
+    unverified (kept). `budget` (one-item list) caps the number of reads. Returns the reads made."""
+    global _dirty
+    with _lock:
+        st = _states.get(address)
+        positions = st.positions() if st else []
+    reads = 0
+    now = int(time.time())
+    for p in positions:
+        key = f"{p.contract}|{p.token}"
+        with _lock:
+            h = _held.get(key)
+        if h and p.amount <= h[1] * 1.001 and now - h[2] < HELD_RECHECK_SECONDS:
+            continue
+        if budget is not None:
+            if budget[0] <= 0:
+                break
+            budget[0] -= 1
+        try:
+            bal = get_balance(p.contract, p.token)
+        except Exception:
+            continue
+        reads += 1
+        bal = 0.0 if bal is None else float(bal)
+        with _lock:
+            if len(_held) > 600:
+                _held.clear()
+            _held[key] = [bal, p.amount, now]
+            _dirty = True
+    return reads
 
 
 def set_cache_path(path: str | None) -> None:
@@ -610,6 +675,12 @@ def set_cache_path(path: str | None) -> None:
                                              [clean_text(f, 40) for f in h[1][:4]]]
                         except (TypeError, ValueError, IndexError):
                             pass
+                    for k, h in (doc.get("held") or {}).items() if isinstance(doc, dict) and isinstance(doc.get("held"), dict) else ():
+                        try:
+                            if len(_held) < 600 and isinstance(k, str) and len(k) < 200 and len(h) == 3:
+                                _held[k] = [float(h[0]), float(h[1]), int(h[2])]
+                        except (TypeError, ValueError):
+                            pass
                     saved = doc.get("names") if isinstance(doc, dict) else None
                     for c, n in (saved.items() if isinstance(saved, dict) else ()):
                         if len(_names) < 500 and is_contract(c) and isinstance(n, str) and n:
@@ -630,7 +701,7 @@ def save_cache() -> None:
             return
         blob = json.dumps({"v": 5, "wallets": {a: s.to_json() for a, s in _states.items()},
                            "names": {c: n for c, n in _names.items() if n},
-                           "hints": dict(_hints)})
+                           "hints": dict(_hints), "held": dict(_held)})
         path, _dirty = _path, False
     if len(blob) > MAX_CACHE_BYTES:
         return
@@ -646,6 +717,7 @@ def clear_cache() -> None:
         _states.clear()
         _names.clear()
         _hints.clear()
+        _held.clear()
         _dirty = False
 
 
@@ -704,7 +776,7 @@ def engaged_positions(address: str, get: Callable[[str, dict], object], now: flo
         first = get("/transfers", {"order": "asc", "size": 1, "from": 0, "status": "success"})
         calls += 1
         if not isinstance(first, list):
-            return Result(st.positions(), st.done, None, "unexpected answer from the transfers API")
+            return Result(_visible(st.positions()), st.done, None, "unexpected answer from the transfers API")
         starts = [_ts(r) for r in first if isinstance(r, dict) and _ts(r) is not None]
         with _lock:
             if starts:
@@ -718,7 +790,7 @@ def engaged_positions(address: str, get: Callable[[str, dict], object], now: flo
         rows = _window(get, st.cursor, end, FLOW_PAGE_SIZE)
         calls += 1
         if not isinstance(rows, list):
-            return Result(st.positions(), st.done, None, "unexpected answer from the transfers API")
+            return Result(_visible(st.positions()), st.done, None, "unexpected answer from the transfers API")
         batch = [r for r in rows if isinstance(r, dict) and _ts(r) is not None]
         stamps = [_ts(r) for r in batch]
         if stamps and (min(stamps) < st.cursor - 1 or max(stamps) > end + 1):
@@ -775,7 +847,7 @@ def engaged_positions(address: str, get: Callable[[str, dict], object], now: flo
     percent = None
     if not st.done and st.total:
         percent = max(0, min(99, int(100 * st.seen / st.total)))
-    return Result(st.positions(), st.done, percent, error)
+    return Result(_visible(st.positions()), st.done, percent, error)
 
 
 def cached_result(address: str) -> "Result | None":
@@ -789,7 +861,7 @@ def cached_result(address: str) -> "Result | None":
         percent = None
         if not st.done and st.total:
             percent = max(0, min(99, int(100 * st.seen / st.total)))
-        return Result(st.positions(), st.done, percent, "")
+        return Result(_visible(st.positions()), st.done, percent, "")
 
 
 def progress(address: str) -> tuple[int, int | None, bool]:

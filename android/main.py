@@ -14,7 +14,7 @@ wallet to see its positions. Refresh/Copy actions sit at the bottom.
 
 from __future__ import annotations
 
-__version__ = "0.1.50"
+__version__ = "0.1.51"
 
 
 
@@ -62,7 +62,7 @@ from kivy.utils import escape_markup, platform
 import report
 from providers.safe import clean_text, safe_error, validate_rpc_url, write_private
 
-APP_VERSION = "0.1.50"
+APP_VERSION = "0.1.51"
 
 
 def _version_problems() -> list[str]:
@@ -1804,6 +1804,8 @@ class OuahzaApp(App):
 
                 try:
                     _fl.catch_up(addr, get, on_progress=on_prog, on_wait=on_wait)
+                    say(f"Tokens lockés {tag} : vérification des soldes des contrats...")
+                    _fl.verify_holdings(addr, _mvx._contract_balance, [60])
                 except Exception as exc:
                     errors.append(f"{addr[:8]}…: {safe_error(exc)}")
                 _fl.save_cache()

@@ -1,2 +1,3 @@
-v0.1.50 : Actualisation partielle : réouverture automatique
-- Après une actualisation partielle (appui long sur la pastille d'un label ou d'un wallet), les labels et wallets qui étaient ouverts se rouvrent tout seuls, à la même position de défilement.
+v0.1.51 : Tokens lockés : vérification du solde réel du contrat
+- Après l'analyse (bouton « Tokens lockés ? », ou la CLI), chaque ligne est vérifiée sur la blockchain : un contrat qui détient VRAIMENT des tokens verrouillés pour vous en détient au moins le montant estimé. S'il en détient moins (pont, conversion, tokens renvoyés ou brûlés), ce n'est pas un verrou et la ligne disparaît. Aucun nom de contrat ni de fonction n'entre en jeu.
+- Un appel par ligne, une seule fois (re-vérifié si le montant augmente, ou après 3 jours). En cas d'erreur réseau la ligne est gardée.

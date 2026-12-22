@@ -38,7 +38,7 @@ delegation contract, not the wallet, so it's covered too:
 
 from __future__ import annotations
 
-__version__ = "0.1.50"
+__version__ = "0.1.51"
 
 
 
@@ -145,6 +145,24 @@ class EmptyCache:
 
 
 _EMPTY = EmptyCache()
+
+
+def _contract_balance(contract: str, token: str):
+    """Balance (units) of `token` held by `contract`; None when it holds none (HTTP 404)."""
+    try:
+        d = request_json("GET", f"{MVX_API}/accounts/{quote(contract, safe='')}/tokens/{quote(token, safe='')}")
+    except requests.RequestException as exc:
+        if re.match(r"HTTP 404\b", str(exc)):
+            return None
+        raise
+    if not isinstance(d, dict):
+        raise requests.RequestException("unexpected balance answer")
+    dec = d.get("decimals")
+    dec = dec if isinstance(dec, int) and 0 <= dec <= 30 else 0
+    try:
+        return int(d.get("balance") or 0) / 10 ** dec
+    except (TypeError, ValueError):
+        raise requests.RequestException("unexpected balance answer") from None
 
 
 def set_empty_cache_path(path: str | None) -> None:
@@ -566,6 +584,10 @@ class MultiversXProvider(BaseProvider):
                         lambda suffix, params: request_json(
                             "GET", f"{MVX_API}/accounts/{qaddr}{suffix}", params=params),
                     )
+                if not cache_only:
+                    # a contract that does not hold the tokens (bridge, converter...) is no lock
+                    mvx_flows.verify_holdings(address, _contract_balance, [mvx_flows.HINTS_PER_REFRESH])
+                    res = mvx_flows.refiltered(address, res)
                 budget = [0 if cache_only else mvx_flows.HINTS_PER_REFRESH]
                 for pos in res.positions:
                     short = f"{pos.contract[:10]}…{pos.contract[-4:]}"

@@ -233,6 +233,44 @@ class TestExchangeExit(unittest.TestCase):
         pos = mvx_flows.compute_engaged(ME, [dep, mig, late])
         self.assertEqual([round(p.amount, 6) for p in pos], [5.0])
 
+    def test_contract_balance_filters_what_it_does_not_hold(self):
+        mvx_flows.clear_cache()
+        mvx_flows.set_cache_path(None)
+        dep = out("d", 1000, LEND, tr(WTAO, 10 * E18))
+        st = mvx_flows.State()
+        st.address = ME
+        st.integrate(ME, [dep], 2 ** 62)
+        mvx_flows._states[ME] = st
+        self.assertEqual(len(mvx_flows.cached_result(ME).positions), 1)
+        # the contract holds more than the estimate: kept
+        mvx_flows.verify_holdings(ME, lambda c, t: 1000.0)
+        self.assertEqual(len(mvx_flows.cached_result(ME).positions), 1)
+        # the contract holds nothing (404): dropped, whatever its name or functions
+        mvx_flows._held.clear()
+        self.assertEqual(mvx_flows.verify_holdings(ME, lambda c, t: None), 1)
+        self.assertEqual(mvx_flows.cached_result(ME).positions, [])
+        # the verdict is kept (no new read) ...
+        self.assertEqual(mvx_flows.verify_holdings(ME, lambda c, t: 1000.0), 0)
+        # ... until the wallet's estimate grows: then it is judged again
+        st.integrate(ME, [out("d2", 5000, LEND, tr(WTAO, 5 * E18))], 2 ** 62)
+        self.assertEqual(len(mvx_flows.cached_result(ME).positions), 1)
+
+    def test_network_error_keeps_the_position(self):
+        mvx_flows.clear_cache()
+        dep = out("d", 1000, LEND, tr(WTAO, 10 * E18))
+        st = mvx_flows.State()
+        st.address = ME
+        st.integrate(ME, [dep], 2 ** 62)
+        mvx_flows._states[ME] = st
+
+        def boom(c, t):
+            raise OSError("down")
+
+        mvx_flows.verify_holdings(ME, boom)
+        self.assertEqual(len(mvx_flows.cached_result(ME).positions), 1)
+        # a budget of 0 reads nothing
+        self.assertEqual(mvx_flows.verify_holdings(ME, lambda c, t: None, budget=[0]), 0)
+
     def test_state_with_links_and_xflow_roundtrips(self):
         mvx_flows.set_cache_path(None)
         mvx_flows.clear_cache()
